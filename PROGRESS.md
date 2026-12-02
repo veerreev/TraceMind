@@ -39,7 +39,7 @@ commit or merge to `master`.
   API Gateway       COMPLETE         `codex/api-gateway`              Public routing, bounded
                                                                        forwarding, and tests pass
 
-  PostgreSQL        NOT STARTED       `codex/target-app-integration`   Preserve existing
+  PostgreSQL        IN PROGRESS      `codex/target-app-integration`   Non-destructive bootstrap added;
   expansion                                                            Payment DB and
                                                                        volume
 
@@ -48,10 +48,10 @@ commit or merge to `master`.
                                                                        Payment/PostgreSQL
                                                                        historically
 
-  End-to-end        NOT STARTED       `codex/target-app-integration`   Contract scenarios
+  End-to-end        IN PROGRESS      `codex/target-app-integration`   Contract scenarios
   verification                                                         not yet rerun
 
-  Owner handoff     NOT STARTED       ---                              No merge to master
+  Owner handoff     NOT STARTED       `codex/target-app-integration`   Awaiting final runtime evidence;
                                                                        by Codex
   -----------------------------------------------------------------------------------------
 
@@ -65,11 +65,11 @@ if current checkout differs.
 
 -   Repository path: `D:\Veer\Projects\Major Project\dev\TraceMind`
 -   Inspection date: `2026-12-02` (Asia/Calcutta)
--   Current branch: `inventory-service`
+-   Current branch: `codex/target-app-integration`
 -   Current HEAD: `a47c0612dbe2269f4c551649b12c8352fe1fba97`
 -   `master` HEAD: same commit (`a47c061`); no Codex changes made to `master`
 -   Working tree status: modified `.idea/.gitignore`; untracked `CODEX_PROJECT_OPERATING_GUIDE.md` and `PROGRESS.md`; preserved
--   Existing branches: `inventory-service`, `master`, `origin/master`
+-   Existing branches: `codex/inventory-service`, `codex/order-service`, `codex/api-gateway`, `codex/target-app-integration`, `master`, `origin/master`
 -   Java version: Java 21.0.12; `JAVA_HOME` points to JDK 21.0.12
 -   Spring Boot version(s): 4.1.2 in Gateway and Payment
 -   Maven wrapper version(s): wrapper 3.3.4; Apache Maven 3.10.0 distribution
@@ -83,7 +83,7 @@ if current checkout differs.
 -   Existing Payment endpoints: `POST /internal/v1/payments`, `GET /internal/v1/payments/{paymentId}`
 -   Existing test commands/results: owner independently verified Gateway `gateway-service/.\\mvnw.cmd test` and Payment `payment-service/.\\mvnw.cmd clean test` completed successfully; existing Surefire reports record Gateway 1 test and Payment 28 tests, all 0 failures/errors/skips
 -   Tracked-secret scan result: no tracked `.env`, secret, credential, or password-named files; local `payment-service/.env` is ignored; values not recorded
--   Notes / discrepancies: Payment uses JPA `ddl-auto=update`; Compose references ignored `payment-service/.env`; Compose lacks Gateway, Inventory, and Order
+-   Notes / discrepancies: Payment uses JPA `ddl-auto=update`; Compose reads the existing ignored `payment-service/.env`; root `.env` values are required for the new bootstrap. No destructive Docker command was run.
 
 ## 3. Contract questions and decisions
 
@@ -218,7 +218,10 @@ canonical SHA-256 fingerprint; lifecycle transitions are state-guarded.
 
 **Exit evidence:** Inventory implementation is on `codex/inventory-service`
 commit `8967a10`; deterministic tests passed and packaging succeeded. Full
-PostgreSQL-backed tests remain pending database credential provisioning.
+PostgreSQL-backed tests remain pending database credential provisioning. The
+integration Docker build reached successful Gateway and Inventory image stages,
+then stalled during Order dependency resolution and was terminated; this is
+an environment/build verification limitation, not an application test failure.
 
 ### Stage 3 --- Order Service contract and persistence design
 
@@ -299,35 +302,48 @@ tests await integration environment provisioning.
 
 ### Stage 6 --- Target application integration and Docker Compose
 
-**Status:** NOT STARTED\
+**Status:** IN PROGRESS\
 **Branch:** `codex/target-app-integration`
 
--   [ ] Create integration branch without modifying `master`.
--   [ ] Assemble reviewed service work on integration branch.
--   [ ] Preserve existing Payment database and volume.
--   [ ] Add separate Inventory and Order data ownership (database/schema
+-   [x] Create integration branch without modifying `master`.
+-   [x] Assemble reviewed service work on integration branch.
+-   [x] Preserve existing Payment database and volume.
+-   [x] Add separate Inventory and Order data ownership (database/schema
     and credentials).
--   [ ] Implement safe repeatable PostgreSQL bootstrap/migrations.
--   [ ] Add Inventory, Order, Gateway to Compose.
--   [ ] Configure internal DNS service URLs.
--   [ ] Keep internal services and PostgreSQL private.
--   [ ] Publish Gateway only, localhost-bound for development.
--   [ ] Add meaningful health checks.
--   [ ] Add health-based startup dependencies.
--   [ ] Add safe `.env.example` and verify ignore rules.
+-   [x] Implement safe repeatable PostgreSQL bootstrap/migrations.
+-   [x] Add Inventory, Order, Gateway to Compose.
+-   [x] Configure internal DNS service URLs.
+-   [x] Keep internal services and PostgreSQL private.
+-   [x] Publish Gateway only, localhost-bound for development.
+-   [x] Add meaningful health checks.
+-   [x] Add health-based startup dependencies.
+-   [x] Add safe `.env.example` and verify ignore rules.
 -   [ ] Verify fresh setup without deleting existing data.
 -   [ ] Verify existing persistent environment remains intact.
 -   [ ] Verify container restart and named-volume persistence.
--   [ ] Document run/test commands.
+-   [x] Document run/test commands.
 -   [ ] Present Stage 6 report to owner.
 
-**Exit evidence:** - Compose services/networks/volumes: - Database
-ownership: - Build/start commands: - Health results: -
-Persistence/restart results: - Owner review:
+**Exit evidence:** Compose configuration passed `docker compose config --quiet`
+with placeholder variables. The non-destructive bootstrap preserves the
+existing `payment_postgres_data` volume and creates `inventory_db`/`inventory_user`
+and `order_db`/`order_user` without dropping databases. An elevated image build
+completed Gateway and Inventory image stages but stalled in Order dependency
+resolution and was terminated after several minutes without output. Runtime
+start, health, restart, persistence, and fresh/existing-data verification remain
+pending. Docker Engine named-pipe access remains an environment limitation;
+the owner independently confirmed the pre-existing containers healthy. No
+volume or database deletion was performed.
+
+Compose configuration validates with `docker compose config --quiet` using
+placeholder variables. Runtime build/start/health/persistence verification is
+pending because Codex cannot access the Docker Engine named pipe; owner
+reported the pre-existing containers healthy. No volume or database deletion
+was performed.
 
 ### Stage 7 --- End-to-end verification and handoff
 
-**Status:** NOT STARTED\
+**Status:** IN PROGRESS\
 **Branch:** `codex/target-app-integration`
 
 -   [ ] Successful checkout.
@@ -351,9 +367,10 @@ Persistence/restart results: - Owner review:
 -   [ ] Owner handoff report delivered.
 -   [ ] Codex stops; no merge to `master`.
 
-**Exit evidence:** - Scenario results: - Test/build commands: - Docker
-verification: - Known limitations: - Branches and commit hashes: - Owner
-handoff:
+**Exit evidence:** End-to-end scenarios are specified but not yet executed
+against the integrated runtime. Service-level evidence is recorded above;
+runtime verification remains pending Docker/database access and completion of
+the Order image build.
 
 ## 5. Branch register
 
@@ -361,18 +378,18 @@ handoff:
   Branch                           Purpose          Base commit    Status         Latest commit
                                                                                   / notes
   -------------------------------- ---------------- -------------- -------------- --------------
-  `codex/inventory-service`        Inventory        `a47c061`     NOT STARTED    
-                                   implementation                                 
+  `codex/inventory-service`        Inventory        `a47c061`     COMPLETE      `8967a10`; deterministic
+                                   implementation                                  tests/package recorded
 
-  `codex/order-service`            Order            `a47c061`     NOT STARTED    
-                                   implementation                                 
+  `codex/order-service`            Order            `a47c061`     IN PROGRESS   `7646526`; DB/downstream
+                                   implementation                                  verification pending
 
-  `codex/api-gateway`              Gateway          `a47c061`     NOT STARTED    
-                                   implementation                                 
+  `codex/api-gateway`              Gateway          `a47c061`     COMPLETE      `545cf50`; 2 tests pass
+                                   implementation
 
-  `codex/target-app-integration`   Compose and      `a47c061`     NOT STARTED    
+  `codex/target-app-integration`   Compose and      `a47c061`     IN PROGRESS   `18fd830` plus integration
                                    end-to-end                                     
-                                   integration                                    
+                                   integration                                    changes pending commit
   ----------------------------------------------------------------------------------------------
 
 Codex must not commit or merge to `master`.
@@ -385,6 +402,8 @@ Codex must not commit or merge to `master`.
   2026-12-02  inventory-service  Gateway  `.\\mvnw.cmd test`  COMPLETE  Independently verified by owner; test suite completed successfully
   2026-12-02  inventory-service  Payment  `.\\mvnw.cmd clean test`  COMPLETE  Independently verified by owner; test suite completed successfully
   2026-12-02  order-service  Order  `.\\mvnw.cmd -B -Dtest=OrderFingerprintTest test`  COMPLETE  2 tests; 0 failures/errors/skips
+  2026-12-02  target-app-integration  Compose  `docker compose config --quiet`  COMPLETE  Placeholder environment validation passed
+  2026-12-02  target-app-integration  Compose images  `docker compose build` (elevated retry)  INCOMPLETE  Gateway and Inventory image stages completed; Order dependency stage stalled and was terminated; no runtime/volume changes
                                                  
 
 Record exact command and concise result. Do not write "tests pass"
@@ -402,15 +421,15 @@ without specifying which tests/command ran.
                                 ignored local                                       
                                 env                                                 
 
-  Inventory   To be designed    Environment   Persistent      To be designed        NOT
-                                variables /   named                                 VERIFIED
-                                ignored local volume/server                         
-                                env                                                 
+  Inventory   `inventory_db`    Environment   Existing        Repeatable            NOT
+                                variables /   Compose         bootstrap/            VERIFIED
+                                ignored local                               JPA update
+                                env
 
-  Order       To be designed    Environment   Persistent      To be designed        NOT
-                                variables /   named                                 VERIFIED
-                                ignored local volume/server                         
-                                env                                                 
+  Order       `order_db`        Environment   Existing        Repeatable            NOT
+                                variables /   Compose         bootstrap/            VERIFIED
+                                ignored local                               JPA update
+                                env
 
   Gateway     None              N/A           None            N/A                   N/A
   ---------------------------------------------------------------------------------------------
@@ -491,6 +510,20 @@ Next action:
 
 - Gateway routes and bounded forwarding implemented on `codex/api-gateway`.
 - Test result: `cmd.exe /d /c mvnw.cmd -B test` passed; 2 tests, 0 failures/errors/skips.
+
+#### 2026-12-02 — Target application integration
+
+- Branch: `codex/target-app-integration`; cherry-picked Inventory `fbc2fff`,
+  Order `6092cdf`, and Gateway `18fd830`; `master` remains at `a47c061`.
+- Added non-destructive PostgreSQL bootstrap for the existing Payment database
+  plus `inventory_db`/`inventory_user` and `order_db`/`order_user`; preserved
+  `payment_postgres_data` and did not run volume/database deletion commands.
+- Added Compose service wiring, private internal services, Gateway-only public
+  publishing, health checks, root `.env.example`, and root run documentation.
+- `docker compose config --quiet` passed with placeholders. Elevated image
+  build completed Gateway and Inventory images, then stalled during Order
+  dependency resolution and was terminated. Runtime and end-to-end verification
+  remain pending; owner-reported container health is recorded separately.
 
 ## 10. Completion summary
 

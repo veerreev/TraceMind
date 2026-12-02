@@ -17,13 +17,29 @@ services:
     networks:
       - tracemind
 
+  postgres-bootstrap:
+    image: postgres:17
+    environment:
+      POSTGRES_ADMIN_USER: ${PAYMENT_DB_USERNAME:?Set PAYMENT_DB_USERNAME}
+      POSTGRES_ADMIN_PASSWORD: ${PAYMENT_DB_PASSWORD:?Set PAYMENT_DB_PASSWORD}
+      INVENTORY_DB_USERNAME: ${INVENTORY_DB_USERNAME:?Set INVENTORY_DB_USERNAME}
+      INVENTORY_DB_PASSWORD: ${INVENTORY_DB_PASSWORD:?Set INVENTORY_DB_PASSWORD}
+      ORDER_DB_USERNAME: ${ORDER_DB_USERNAME:?Set ORDER_DB_USERNAME}
+      ORDER_DB_PASSWORD: ${ORDER_DB_PASSWORD:?Set ORDER_DB_PASSWORD}
+    volumes:
+      - ./infra/postgres/bootstrap.sh:/bootstrap.sh:ro
+    entrypoint: ["/bin/sh", "/bootstrap.sh"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - tracemind
+
   payment-service:
     build:
       context: ./payment-service
       dockerfile: Dockerfile
     image: tracemind/payment-service:local
-    ports:
-      - "127.0.0.1:8082:8082"
     env_file:
       - ./payment-service/.env
     environment:
@@ -35,6 +51,75 @@ services:
       - tracemind
     healthcheck:
       test: [ "CMD", "curl", "--fail", "--silent", "--show-error", "http://localhost:8082/actuator/health" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  inventory-service:
+    build:
+      context: ./inventory-service
+      dockerfile: Dockerfile
+    image: tracemind/inventory-service:local
+    environment:
+      INVENTORY_DB_URL: jdbc:postgresql://postgres:5432/inventory_db
+      INVENTORY_DB_USERNAME: ${INVENTORY_DB_USERNAME:?Set INVENTORY_DB_USERNAME}
+      INVENTORY_DB_PASSWORD: ${INVENTORY_DB_PASSWORD:?Set INVENTORY_DB_PASSWORD}
+    depends_on:
+      postgres-bootstrap:
+        condition: service_completed_successfully
+    networks:
+      - tracemind
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "http://localhost:8083/actuator/health/readiness"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  order-service:
+    build:
+      context: ./order-service
+      dockerfile: Dockerfile
+    image: tracemind/order-service:local
+    environment:
+      ORDER_DB_URL: jdbc:postgresql://postgres:5432/order_db
+      ORDER_DB_USERNAME: ${ORDER_DB_USERNAME:?Set ORDER_DB_USERNAME}
+      ORDER_DB_PASSWORD: ${ORDER_DB_PASSWORD:?Set ORDER_DB_PASSWORD}
+      INVENTORY_SERVICE_BASE_URL: http://inventory-service:8083
+      PAYMENT_SERVICE_BASE_URL: http://payment-service:8082
+    depends_on:
+      postgres-bootstrap:
+        condition: service_completed_successfully
+      inventory-service:
+        condition: service_healthy
+      payment-service:
+        condition: service_healthy
+    networks:
+      - tracemind
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "http://localhost:8081/actuator/health/readiness"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  gateway-service:
+    build:
+      context: ./gateway-service
+      dockerfile: Dockerfile
+    image: tracemind/gateway-service:local
+    environment:
+      ORDER_SERVICE_BASE_URL: http://order-service:8081
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      order-service:
+        condition: service_healthy
+    networks:
+      - tracemind
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "http://localhost:8080/actuator/health/readiness"]
       interval: 10s
       timeout: 5s
       retries: 5
