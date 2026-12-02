@@ -6,18 +6,22 @@ psql_admin() {
     -h postgres -U "$POSTGRES_ADMIN_USER" -d postgres "$@"
 }
 
+sql_literal() {
+  printf "%s" "$1" | sed "s/'/''/g"
+}
+
 create_role_if_missing() {
   role_name="$1"
   role_password="$2"
+  role_name_literal=$(sql_literal "$role_name")
+  role_password_literal=$(sql_literal "$role_password")
   exists=$(PGPASSWORD="$POSTGRES_ADMIN_PASSWORD" psql -At \
     -h postgres -U "$POSTGRES_ADMIN_USER" -d postgres \
-    -v role_name="$role_name" \
-    -c "SELECT 1 FROM pg_roles WHERE rolname = :'role_name'")
+    -c "SELECT 1 FROM pg_roles WHERE rolname = '$role_name_literal'")
   if [ "$exists" != "1" ]; then
     sql=$(PGPASSWORD="$POSTGRES_ADMIN_PASSWORD" psql -At \
       -h postgres -U "$POSTGRES_ADMIN_USER" -d postgres \
-      -v role_name="$role_name" -v role_password="$role_password" \
-      -c "SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', :'role_name', :'role_password')")
+      -c "SELECT format('CREATE ROLE %I LOGIN PASSWORD %L', '$role_name_literal', '$role_password_literal')")
     psql_admin -c "$sql"
   fi
 }
@@ -25,15 +29,15 @@ create_role_if_missing() {
 create_database_if_missing() {
   database_name="$1"
   owner_name="$2"
+  database_name_literal=$(sql_literal "$database_name")
+  owner_name_literal=$(sql_literal "$owner_name")
   exists=$(PGPASSWORD="$POSTGRES_ADMIN_PASSWORD" psql -At \
     -h postgres -U "$POSTGRES_ADMIN_USER" -d postgres \
-    -v database_name="$database_name" \
-    -c "SELECT 1 FROM pg_database WHERE datname = :'database_name'")
+    -c "SELECT 1 FROM pg_database WHERE datname = '$database_name_literal'")
   if [ "$exists" != "1" ]; then
     sql=$(PGPASSWORD="$POSTGRES_ADMIN_PASSWORD" psql -At \
       -h postgres -U "$POSTGRES_ADMIN_USER" -d postgres \
-      -v database_name="$database_name" -v owner_name="$owner_name" \
-      -c "SELECT format('CREATE DATABASE %I OWNER %I', :'database_name', :'owner_name')")
+      -c "SELECT format('CREATE DATABASE %I OWNER %I', '$database_name_literal', '$owner_name_literal')")
     psql_admin -c "$sql"
   fi
   psql_admin -c "REVOKE CONNECT ON DATABASE \"$database_name\" FROM PUBLIC"
