@@ -1,4 +1,4 @@
-package com.tracemind.gatewayservice.controller;
+package com.tracemind.gateway.controller;
 
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RestController;
