@@ -2,7 +2,7 @@
 
 **Document:** `CONTRACT.md`  
 **Contract version:** 0.1 (proposed initial contract)  
-**Status:** Draft for team review  
+**Status:** Finalized implementation contract — Decisions 1–15 approved; implementation conventions are explicit below
 **Scope:** Target distributed application only
 
 ---
@@ -22,7 +22,7 @@ It covers:
 
 The contract defines service responsibilities, HTTP endpoints, JSON request and response structures, persistence responsibilities, and error handling.
 
-**This is a proposed design contract, not a claim that these endpoints or schemas are already implemented.** The SRS describes the target application as a sample distributed application with an API Gateway, Order Service, Payment Service, Inventory Service, and persistence. It does not prescribe detailed business rules or endpoint schemas. The assumptions below therefore need team review before implementation.
+**This is a proposed design contract, not a claim that these endpoints or schemas are already implemented.** The SRS describes the target application as a sample distributed application with an API Gateway, Order Service, Payment Service, Inventory Service, and persistence. The eight decisions listed below are owner-approved; the unresolved technical questions in Section 13 still require review before implementation.
 
 The TraceMind platform's own APIs (telemetry, experiments, incidents, anomaly detection, RCA, dashboard, etc.) are explicitly out of scope.
 
@@ -30,18 +30,21 @@ The TraceMind platform's own APIs (telemetry, experiments, incidents, anomaly de
 
 The initial target application is a small synchronous order/checkout application intended to generate realistic inter-service traffic for observability and fault-injection experiments.
 
-1. The client communicates only with the API Gateway for application operations.
+1. The target application is a customer/product order and checkout application. The client communicates only with the API Gateway for application operations.
 2. The API Gateway routes client order requests to the Order Service. It does not implement order, payment, or inventory business logic.
 3. The Order Service orchestrates checkout and is the only service in this initial design that calls both Payment and Inventory.
 4. Payment and Inventory do not expose client-facing endpoints.
 5. Service-to-service communication uses HTTP/JSON over the internal Docker network.
-6. PostgreSQL is accessed by Payment and Inventory through their own persistence layers using a database driver/SQL. PostgreSQL is **not** an HTTP microservice and does not call the application services.
+6. PostgreSQL is accessed by Payment, Inventory, and Order through their own persistence layers using a database driver/SQL. PostgreSQL is **not** an HTTP microservice and does not call the application services. All three logical databases run in the existing PostgreSQL container and use separate credentials: `payment_db`, a separately named Inventory database/credential pair, and `order_db` with `order_user`.
 7. Payment and Inventory own their data. The Order Service does not directly read or write their tables.
 8. The initial checkout flow is synchronous. Asynchronous messaging/events can be introduced later if the implementation requires them.
-9. Payment is simulated for the target application; no real payment provider or sensitive card data is included.
+9. Payment is simulated only for the target application; no external payment provider or sensitive card data is included.
 10. Amounts are represented as integer minor units (for example, `2599` means 25.99 in the currency specified). This avoids floating-point money calculations.
 11. All timestamps use ISO 8601 UTC strings.
-12. Every client order-creation request must include an idempotency key so that a retry does not create duplicate orders or duplicate payment attempts.
+12. Every client order-creation request must include an idempotency key so that a retry does not create duplicate orders, reservations, or payment attempts.
+13. Failed orders are retained with status `PAYMENT_FAILED` after a definitive payment failure. Inventory reservations are released explicitly; there is no automatic reservation expiry.
+14. Inventory reservations support `RESERVED`, `COMMITTED`, and `RELEASED` states. Successful payment is followed by an idempotent transactional commit; definitive payment failure is followed by an idempotent transactional release.
+15. The public order retrieval endpoint and internal product lookup endpoint are required for the first demo: `GET /api/v1/orders/{orderId}` and `GET /internal/v1/products/{productId}`.
 
 ### 2.1 Checkout sequence
 
@@ -52,15 +55,16 @@ The proposed successful flow is:
 3. Order Service validates the request and creates an order in `PENDING` state.
 4. Order Service asks Inventory Service to reserve the requested quantities.
 5. If inventory is reserved, Order Service asks Payment Service to process the payment.
-6. If payment succeeds, Order Service marks the order `CONFIRMED`.
-7. Order Service returns the order result through the Gateway to the client.
+6. If payment succeeds, Order Service asks Inventory Service to commit the reservation. The commit is transactional and idempotent.
+7. Order Service marks the order `CONFIRMED` only after Inventory confirms `COMMITTED`.
+8. Order Service returns the order result through the Gateway to the client.
 
 Failure handling:
 
 - If inventory cannot be reserved, the order is marked `REJECTED`; payment is not attempted.
-- If payment is declined or fails definitively, Order Service asks Inventory Service to release the reservation and marks the order `PAYMENT_FAILED`.
-- If a dependency times out and the outcome is unknown, Order Service must not blindly repeat a non-idempotent operation. It should use the same idempotency key when retrying or query the dependency to establish the outcome.
-- If releasing inventory fails, the order remains failed and the release failure is logged/observable for later retry or investigation. The system must not report that the reservation was released unless Inventory confirms it.
+- If payment is declined or fails definitively, Order Service asks Inventory Service to release the reservation and retains the order as `PAYMENT_FAILED` only after the payment outcome is known. A release is transactional and idempotent.
+- If a dependency times out and the outcome is unknown, Order Service must not blindly repeat a non-idempotent operation. It must use the same idempotency key and identical body when retrying, or query the dependency to establish the outcome. It must not commit or release inventory while payment remains unknown.
+- If committing or releasing inventory fails, Order Service persists the incomplete workflow/compensation state and must not report `CONFIRMED`, `COMMITTED`, or `RELEASED` without the corresponding confirmed response. The retry/reconciliation policy for a still-unresolved compensation is an open technical question in Section 13.
 
 The Order Service is the checkout orchestrator. This keeps business decisions out of the Gateway.
 
@@ -70,10 +74,10 @@ The Order Service is the checkout orchestrator. This keeps business decisions ou
 |---|---|---|
 | Client | Submit order requests; retrieve order details; display returned status and errors | Call Payment or Inventory directly; connect to PostgreSQL |
 | API Gateway | Public HTTP entry point; route requests to Order Service; apply cross-cutting request handling; propagate request/trace identifiers; return downstream responses/errors | Implement checkout, payment, or stock business rules; access service databases |
-| Order Service | Validate order-level rules; create and update order state; orchestrate inventory reservation and payment; handle compensation; expose order endpoints | Read/write Payment or Inventory tables directly; implement payment processing or stock accounting |
+| Order Service | Own the order database; validate order-level rules; create and update order state; orchestrate inventory reservation, payment, and reservation commit/release; handle compensation; expose order endpoints | Read/write Payment or Inventory tables directly; implement payment processing or stock accounting |
 | Payment Service | Process simulated payment requests; enforce payment idempotency; persist payment attempts/results; return payment outcome | Create or update orders; reserve inventory; expose its API to the client in this design |
-| Inventory Service | Maintain product stock; reserve and release quantities; prevent overselling; persist stock and reservation state | Process payments; create or update orders; expose its API to the client in this design |
-| PostgreSQL | Durable persistence for Payment and Inventory data | Initiate HTTP calls or business workflows; act as an application API |
+| Inventory Service | Maintain product stock; reserve, commit, and release quantities; prevent overselling; persist stock and reservation state | Process payments; create or update orders; expose its API to the client in this design |
+| PostgreSQL | Durable persistence for separate Payment, Inventory, and Order databases in one container | Initiate HTTP calls or business workflows; act as an application API; permit cross-database service access |
 
 ### 3.1 Communication overview
 
@@ -82,9 +86,11 @@ The Order Service is the checkout orchestrator. This keeps business decisions ou
 | Client | API Gateway | HTTP/JSON | Create and retrieve orders |
 | API Gateway | Order Service | Internal HTTP/JSON | Forward public order operations |
 | Order Service | Inventory Service | Internal HTTP/JSON | Reserve and release stock |
+| Order Service | Inventory Service | Internal HTTP/JSON | Commit a reservation after successful payment |
 | Order Service | Payment Service | Internal HTTP/JSON | Process and retrieve payment outcome |
 | Payment Service | PostgreSQL | PostgreSQL wire protocol / SQL via driver | Persist payment records |
 | Inventory Service | PostgreSQL | PostgreSQL wire protocol / SQL via driver | Persist products, stock, and reservations |
+| Order Service | PostgreSQL | PostgreSQL wire protocol / SQL via driver | Persist orders, order items, workflow state, and idempotency records |
 
 **Two-way communication clarification:** In the service-to-service rows, the caller sends a request and the receiver returns an HTTP response on that same connection. This does not mean both services independently initiate requests. In the database rows, the application service initiates SQL operations and receives query results; PostgreSQL does not call the service.
 
@@ -224,7 +230,7 @@ The client does not supply the price or total. The Order Service obtains trusted
 |---|---|---|
 | `orderId` | string (UUID) | Created order |
 | `customerId` | string (UUID) | Customer |
-| `status` | string enum | `CONFIRMED`, `PAYMENT_FAILED`, or `REJECTED` |
+| `status` | string enum | `PENDING`, `CONFIRMED`, `PAYMENT_FAILED`, `PAYMENT_OUTCOME_UNKNOWN`, or `REJECTED` |
 | `items` | array | Items and server-calculated prices |
 | `items[].productId` | string (UUID) | Product |
 | `items[].quantity` | integer | Ordered quantity |
@@ -236,7 +242,15 @@ The client does not supply the price or total. The Order Service obtains trusted
 | `paymentId` | string (UUID) or null | Payment record, if one was created |
 | `createdAt` | string (date-time) | Creation timestamp |
 
-`201 Created` means the order resource was created. It does not guarantee that payment succeeded. The `status` field communicates the business outcome. For example, a declined simulated payment can produce `201` with `status: "PAYMENT_FAILED"` and a payment record.
+`201 Created` means the order resource was created. It does not guarantee
+that payment or inventory commit succeeded. The `status` field communicates
+the persisted business/workflow outcome. A declined simulated payment can
+produce `201` with `status: "PAYMENT_FAILED"` and a payment record. A
+successful payment whose inventory commit is still pending can produce `201`
+with `status: "PENDING"`. If payment outcome remains unknown after the
+bounded retry/lookup policy, the create request returns `504
+DEPENDENCY_TIMEOUT`; the persisted order is later retrievable with status
+`PAYMENT_OUTCOME_UNKNOWN`.
 
 **Business rejection — `409 Conflict`**
 
@@ -304,6 +318,11 @@ The Gateway should:
 - avoid automatically retrying order creation unless the same idempotency key is preserved;
 - return the Order Service's response status and body without changing business meaning;
 - return a standard gateway error envelope if the Order Service cannot be reached.
+
+When Order Service returns `504 DEPENDENCY_TIMEOUT`, Gateway preserves that
+status and error envelope. The order may already exist and can be retrieved
+later using the client-visible order ID when one was returned in a response
+detail or through the idempotent retry result.
 
 No public Gateway routes to Payment or Inventory are defined in this initial contract.
 
@@ -374,6 +393,15 @@ This endpoint allows Order Service to obtain the authoritative unit price and cu
 
 **Required header:** `Idempotency-Key` (Order Service supplies a stable key for this order's reservation operation).
 
+Inventory stores a request fingerprint with the idempotency key. The
+fingerprint is a SHA-256 hash of a canonical JSON representation containing
+`orderId` and the normalized item list. Items are represented in deterministic
+`productId` order; duplicate product IDs are rejected with `400
+VALIDATION_ERROR` rather than silently merged. The same key with the same
+fingerprint returns the original reservation representation and does not
+deduct stock again. The same key with a different fingerprint returns `409
+IDEMPOTENCY_KEY_CONFLICT`.
+
 **Request**
 
 ```json
@@ -424,7 +452,43 @@ This endpoint allows Order Service to obtain the authoritative unit price and cu
 
 Inventory must reserve all requested items atomically: either all requested quantities are reserved or none are. Concurrent requests must not cause stock to become negative.
 
-### 7.3 Release a reservation
+### 7.3 Commit a reservation
+
+`POST /internal/v1/inventory/reservations/{reservationId}/commit`
+
+This operation is called after the Payment Service returns `SUCCEEDED`.
+It must atomically transition the reservation from `RESERVED` to
+`COMMITTED`. It must not increase or decrease available stock again: the
+stock deduction occurred during reservation and commit records the final
+state of that deduction.
+
+**Success — `200 OK`**
+
+```json
+{
+  "reservationId": "1cb96cc0-65cb-4a1b-8c85-44e93804ab45",
+  "orderId": "1b72cb34-ff0c-48f4-bd57-b45d0c9a4a21",
+  "status": "COMMITTED",
+  "committedAt": "2026-11-02T10:16:00Z"
+}
+```
+
+Repeated commit requests for an already `COMMITTED` reservation return
+`200 OK` with the existing committed representation and do not consume
+stock again.
+
+**Errors**
+
+| Status | Code | Meaning |
+|---:|---|---|
+| `404` | `RESERVATION_NOT_FOUND` | Reservation does not exist |
+| `409` | `RESERVATION_NOT_COMMITTABLE` | Reservation is already `RELEASED` |
+| `503` | `DATABASE_UNAVAILABLE` | Inventory database unavailable |
+
+The transition must be protected by a database transaction and row-level
+locking or an equivalent conditional update.
+
+### 7.4 Release a reservation
 
 `DELETE /internal/v1/inventory/reservations/{reservationId}`
 
@@ -441,14 +505,32 @@ Used as a compensating operation if payment definitively fails after stock has b
 }
 ```
 
-Repeated release requests should be safe: if the reservation is already `RELEASED`, return `200 OK` with its current state. A reservation that does not exist returns `404 RESERVATION_NOT_FOUND`.
+Repeated release requests should be safe: if the reservation is already
+`RELEASED`, return `200 OK` with its current state and do not return stock
+again. A `COMMITTED` reservation cannot be released and returns `409
+RESERVATION_NOT_RELEASABLE`. A reservation that does not exist returns `404
+RESERVATION_NOT_FOUND`. The transition and stock return must be one
+transaction.
 
-### 7.4 Inventory response states
+**Errors**
+
+| Status | Code | Meaning |
+|---:|---|---|
+| `404` | `RESERVATION_NOT_FOUND` | Reservation does not exist |
+| `409` | `RESERVATION_NOT_RELEASABLE` | Reservation is already `COMMITTED` |
+| `503` | `DATABASE_UNAVAILABLE` | Inventory database unavailable |
+
+### 7.5 Inventory reservation lifecycle and response states
 
 - `RESERVED` — quantities have been reserved.
+- `COMMITTED` — payment succeeded and the reservation was finalized; quantities remain deducted.
 - `RELEASED` — previously reserved quantities have been returned to available stock.
 
-A reservation is not the same as a completed sale. The initial contract does not require a separate stock-commit endpoint; stock decrement/commit semantics should be agreed before implementation if the team wants reservations to expire or be committed separately.
+Allowed transitions are exactly `RESERVED → COMMITTED` and `RESERVED → RELEASED`.
+`COMMITTED` and `RELEASED` are terminal states. A committed reservation
+cannot be released, and a released reservation cannot be committed. No
+automatic expiry exists; Order Service explicitly requests commit or
+release.
 
 ---
 
@@ -560,7 +642,9 @@ This endpoint is useful when Order Service receives a timeout and needs to deter
 
 PostgreSQL does not expose REST endpoints in this architecture. The following is a **logical persistence contract** describing the minimum data each service owns. SQL table names and columns may be adjusted during implementation, but ownership and data meaning should remain consistent.
 
-The services may initially use one PostgreSQL server/container for convenience, but should use separate databases or schemas and credentials so that each service owns its data. One service must not query or modify another service's tables.
+The services use one PostgreSQL server/container with separate databases and
+credentials so that each service owns its data. One service must not query or
+modify another service's tables.
 
 ### 9.1 Payment Service persistence
 
@@ -592,6 +676,10 @@ Payment Service writes and reads this data through its own repository/persistenc
 
 ### 9.2 Inventory Service persistence
 
+Inventory owns the separate PostgreSQL database `inventory_db` and
+authenticates as `inventory_user`. Its credentials cannot access Payment or
+Order data.
+
 Suggested tables: `products`, `inventory_stock`, and `stock_reservations`.
 
 **`products`**
@@ -619,8 +707,9 @@ Suggested tables: `products`, `inventory_stock`, and `stock_reservations`.
 | `reservation_id` | UUID | Primary key |
 | `order_id` | UUID | Required |
 | `idempotency_key` | VARCHAR(255) | Required; unique |
-| `status` | VARCHAR(20) | `RESERVED` or `RELEASED` |
+| `status` | VARCHAR(20) | `RESERVED`, `COMMITTED`, or `RELEASED` |
 | `created_at` | TIMESTAMPTZ | Required |
+| `committed_at` | TIMESTAMPTZ | Nullable; set only on commit |
 | `released_at` | TIMESTAMPTZ | Nullable |
 
 **`stock_reservation_items`**
@@ -637,9 +726,87 @@ Recommended constraints/indexes:
 - Index on `stock_reservations.order_id`.
 - Check constraints preventing negative stock and non-positive reservation quantities.
 - Use a database transaction and appropriate row locking or conditional update when reserving stock, so concurrent reservations cannot oversell inventory.
-- Releasing a reservation must be transactional and idempotent.
+- Reserving, committing, and releasing a reservation must be transactional. Commit and release must use a state-guarded update so each operation is idempotent and cannot apply a terminal transition twice.
 
 Inventory Service alone reads and writes these tables. The Order Service obtains product and reservation information through the Inventory Service API.
+
+#### 9.2.1 Repeatable demo seed data
+
+The initial catalogue uses deterministic UUIDs and repeatable seed data. The
+seed operation must be non-destructive for existing rows and must not reduce
+or reset stock on repeated application startup.
+
+| Product ID | Name | Unit price minor | Currency | Initial stock |
+|---|---|---:|---|---:|
+| `a6b0a15c-8c9d-4b67-9c4d-8a54e4a03c17` | Demo product | 1299 | INR | 100 |
+| `b7c1b26d-9d0e-4c78-8d5e-9b65f5b14d28` | Demo product plus | 2599 | INR | 50 |
+| `c8d2c37e-0e1f-4d89-9e6f-ac76a6c25e39` | Demo accessory | 499 | INR | 200 |
+
+### 9.3 Order Service persistence
+
+The Order Service owns the separate PostgreSQL database `order_db` and
+authenticates as `order_user`. Payment and Inventory credentials must not
+grant access to this database, and Order credentials must not grant access
+to Payment or Inventory databases. All three databases run in the existing
+PostgreSQL container but remain logically separate and independently
+authenticated.
+
+The logical schema must include at least:
+
+**`orders`**
+
+| Column | SQL type | Constraints / meaning |
+|---|---|---|
+| `order_id` | UUID | Primary key |
+| `customer_id` | UUID | Required |
+| `status` | VARCHAR(40) | `PENDING`, `REJECTED`, `CONFIRMED`, `PAYMENT_FAILED`; additional owner-approved unknown/compensation states may be added |
+| `currency` | CHAR(3) | Required order currency |
+| `total_amount_minor` | BIGINT | Required; non-negative calculated total |
+| `payment_id` | UUID | Nullable until Payment creates a resource |
+| `reservation_id` | UUID | Nullable until Inventory reserves stock |
+| `payment_idempotency_key` | VARCHAR(255) | Nullable/unique when payment is attempted |
+| `reservation_idempotency_key` | VARCHAR(255) | Required once reservation is attempted |
+| `workflow_state` | VARCHAR(50) | Required durable orchestration state, including `COMMIT_PENDING` and `PAYMENT_OUTCOME_UNKNOWN` |
+| `compensation_state` | VARCHAR(50) | Required durable release/commit outcome tracking, including incomplete/manual-recovery states |
+| `created_at` | TIMESTAMPTZ | Required |
+| `updated_at` | TIMESTAMPTZ | Required |
+
+**`order_items`**
+
+| Column | SQL type | Constraints / meaning |
+|---|---|---|
+| `order_id` | UUID | FK to `orders`; part of primary key |
+| `product_id` | UUID | Required |
+| `quantity` | INTEGER | Required; positive |
+| `unit_price_minor` | BIGINT | Required immutable price snapshot from Inventory at order creation |
+| `currency` | CHAR(3) | Required immutable item currency snapshot |
+| `line_total_minor` | BIGINT | Required calculated value |
+
+**`order_idempotency_records`**
+
+| Column | SQL type | Constraints / meaning |
+|---|---|---|
+| `idempotency_key` | VARCHAR(255) | Primary/unique key supplied by the client |
+| `request_fingerprint` | CHAR(64) or equivalent | Required canonical hash of the validated request body |
+| `order_id` | UUID | Required FK to `orders` |
+| `created_at` | TIMESTAMPTZ | Required |
+| `last_seen_at` | TIMESTAMPTZ | Required |
+
+Order creation must atomically establish the idempotency record and order,
+or return the existing order. The same key with the same canonical request
+fingerprint returns the existing order result; the same key with a different
+fingerprint returns `409 IDEMPOTENCY_KEY_CONFLICT`. The fingerprint must
+include the validated customer ID, ordered product IDs and quantities, and
+payment method, using a documented canonical ordering/serialization.
+Order idempotency records are retained indefinitely in the initial
+implementation; no automatic cleanup is permitted.
+
+The order representation returned by `GET /api/v1/orders/{orderId}` must be
+reconstructible from `orders` and `order_items`, including captured prices,
+currency, payment reference, reservation reference, status, and timestamps.
+Workflow and compensation fields must allow an incomplete payment or
+inventory operation to be identified without querying another service's
+database.
 
 ---
 
@@ -692,6 +859,17 @@ These values are starting points, not performance requirements.
 - A timeout does not prove that the receiver did not process the request.
 - Log dependency name, operation, duration, outcome, request ID, and trace context.
 
+If a Payment request times out, Order Service must first use the same
+payment idempotency key and identical request body for a bounded retry or
+query the payment resource when its ID is known. If the result remains
+unknown, Order must persist an incomplete/unknown-payment workflow state,
+must not make a fresh payment attempt with a new key, and must not commit or
+release the inventory reservation. The create request returns `504
+DEPENDENCY_TIMEOUT`; the persisted order uses public status
+`PAYMENT_OUTCOME_UNKNOWN` once that state is recorded. A later idempotent
+retry or order retrieval returns the persisted order state rather than
+creating a second payment attempt.
+
 ### 10.4 Order consistency and compensation
 
 The checkout flow spans multiple services and databases; it is not one distributed PostgreSQL transaction.
@@ -703,9 +881,33 @@ The Order Service should coordinate the workflow:
 | 1 | Create order as `PENDING` | Return an appropriate error |
 | 2 | Reserve inventory | Mark order `REJECTED` if stock is unavailable |
 | 3 | Process payment | If definitively declined, release inventory and mark `PAYMENT_FAILED` |
-| 4 | Confirm order | Mark `CONFIRMED` after successful payment |
+| 4 | Commit inventory | Mark the reservation `COMMITTED` after successful payment |
+| 5 | Confirm order | Mark `CONFIRMED` only after the commit response is confirmed |
 
-If a timeout leaves payment outcome unknown, do not release stock or initiate a fresh payment until the payment outcome has been checked. If a compensation operation fails, record it clearly so it can be retried or investigated.
+If a timeout leaves payment outcome unknown, do not release stock, commit
+stock, or initiate a fresh payment until the payment outcome has been checked.
+If payment succeeds but the inventory commit fails, keep the public order
+status `PENDING`, persist internal workflow state `COMMIT_PENDING`, and do not
+repeat payment or claim `CONFIRMED`/`COMMITTED`. Bounded commit retries may
+reuse the same reservation operation; no background reconciliation worker is
+required by this contract. If payment definitively fails but release fails,
+persist `PAYMENT_FAILED` with an incomplete compensation marker, perform
+bounded release retries, and require manual/operator recovery if retries are
+exhausted. Do not claim `RELEASED` without Inventory confirmation.
+
+Product lookup is authoritative for `unitPriceMinor`, `currency`, and
+`active`. Order Service must reject inactive or missing products, reject
+mixed item currencies with `422`, perform no currency conversion, calculate
+line and total amounts using integer minor units with overflow checks, and
+persist immutable unit-price/currency snapshots in `order_items`. Inventory
+owns product prices; Order owns only the snapshots.
+
+Transactions are local to one service/database: Order transactionally
+persists its order, items, idempotency record, and workflow state; Inventory
+transactionally reserves, commits, or releases stock; Payment
+transactionally persists an idempotent payment result. No cross-service
+operation is one database transaction; the Order Service coordinates the
+saga through HTTP and durable workflow state.
 
 This is a small orchestrated saga-style workflow; the initial implementation does not require a message broker.
 
@@ -752,25 +954,42 @@ A future asynchronous event such as `OrderConfirmed` or `PaymentFailed` may be u
 - Successful order: stock reserved, payment succeeds, order confirmed.
 - Insufficient stock: order rejected; Payment Service is not called.
 - Payment declined: reservation released; order marked payment failed.
+- Successful payment: reservation committed transactionally and idempotently; order confirmed only after commit confirmation.
 - Inventory Service unavailable: no payment attempt; dependency error returned.
 - Payment Service unavailable before processing: bounded failure response; no false confirmation.
 - Payment timeout after possible processing: idempotency/query prevents duplicate payment.
 - Duplicate client order request with same idempotency key and same body: same order result returned.
 - Same idempotency key with a different body: `409 IDEMPOTENCY_KEY_CONFLICT`.
 - Inventory reservation race: stock never becomes negative.
+- Repeated reservation commit does not consume stock again.
+- Repeated reservation release does not return stock again.
 - Order retrieval: current persisted order state returned.
 
 ---
 
-## 13. Items requiring team confirmation
+## 13. Approved decisions and implementation conventions
 
-The SRS and initial implementation plan establish the target application components and broad purpose, but do not specify the detailed business contract. Confirm these decisions before treating this draft as final:
+The owner approved these fifteen decisions:
 
-1. Is the target application's demo use case an order/checkout flow with customer and product IDs?
-2. Should payment be simulated, as assumed here, or should it integrate with an external provider?
-3. Should an order be retained with `PAYMENT_FAILED` status after a decline, or should failed orders be represented differently?
-4. Should inventory reservations expire automatically, or is explicit release sufficient for the initial version?
-5. Will Payment and Inventory use separate PostgreSQL databases, separate schemas, or separate credentials within one database?
-6. Are the proposed public order retrieval endpoint and internal product lookup endpoint required for the first demo?
+1. The demo use case is a customer/product order and checkout flow.
+2. Payments are simulated only; no external payment provider is used.
+3. Failed orders are retained with status `PAYMENT_FAILED`.
+4. Inventory reservations are released explicitly; there is no automatic expiry.
+5. Payment and Inventory use separate databases and credentials.
+6. The public order retrieval and internal product lookup endpoints are required.
+7. Inventory reservations support `COMMITTED`, with transactional, idempotent commit at `POST /internal/v1/inventory/reservations/{reservationId}/commit`.
+8. Order Service owns `order_db` and authenticates as `order_user`; all three databases run in the existing PostgreSQL container while remaining logically separate and independently authenticated.
+9. If payment outcome remains unknown after bounded same-key retry and lookup, return `504 DEPENDENCY_TIMEOUT`, persist the order/workflow, use public status `PAYMENT_OUTCOME_UNKNOWN`, and do not commit or release inventory.
+10. If inventory commit fails after successful payment, keep public status `PENDING`, persist internal state `COMMIT_PENDING`, never repeat payment, and do not confirm until Inventory returns `COMMITTED`.
+11. If release fails after definitive payment decline, persist incomplete compensation, use bounded retries, and require manual/operator recovery after retry exhaustion; no background reconciliation worker is part of the initial implementation.
+12. Every order uses one currency; mixed-currency orders return `422`; no conversion or exchange-rate integration exists.
+13. Initial demo products use deterministic UUIDs and repeatable, non-destructive seed data documented in Section 9.2.1.
+14. Order idempotency records are retained indefinitely; no automatic cleanup exists in the initial implementation.
+15. Inventory owns `inventory_db` and authenticates as `inventory_user`.
 
-Until these are agreed, this document should be treated as **Draft 0.1**, not as an approved or implemented contract.
+Implementation conventions fixed by this contract include SHA-256 request
+fingerprints for Inventory and Order idempotency, canonical product-ID
+ordering for fingerprints, state-guarded transactional reservation
+transitions, same-key/identical-body payment retries, and durable local
+workflow state for incomplete cross-service operations. No further owner
+decision is required to begin implementation.
